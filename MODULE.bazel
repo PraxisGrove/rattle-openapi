@@ -20,24 +20,24 @@ local_path_override(
 
 git_override(
     module_name = "rattle_json",
-    commit = "75f894ff7f341bde51012f801399974cc20c62e7",
+    commit = "3ffe9abe8a873c7fc91ae32c762e2fafde549677",
     remote = "https://github.com/PraxisGrove/rattle-json.git",
 )
 
 git_override(
     module_name = "rattle_regex",
-    commit = "e8d220655c6b6c16aca7b69f6a89c4d63911f305",
+    commit = "db1be589d6edbdf7e7c6f651db6965e674f6b01f",
     remote = "https://github.com/PraxisGrove/rattle-regex.git",
 )
 
 git_override(
     module_name = "rattle_jsonschema",
-    commit = "7cbd1d5799a1400f43e321791639085eae3c3f6c",
+    commit = "10d25f9271930bd7bc5733b5a104b081fce1b62d",
     remote = "https://github.com/PraxisGrove/rattle-jsonschema.git",
 )
 
 git_override(
     module_name = "rattle_url",
-    commit = "26a5ae80c6df893bd457d724d50c1753ca4c6312",
+    commit = "54a6a598751fba9d0be427bddb2cab27f9fd3793",
     remote = "https://github.com/PraxisGrove/rattle-url.git",
 )
