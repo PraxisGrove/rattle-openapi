@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-openapi`: OpenAPI Initiative v3.1.0 specification builder, structural linter,
+//! templated `{param}` path router, and JSON Schema 2020-12 request contract validator.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_json::{JsonObject, JsonValue, parse as parse_json, to_string as json_to_string};
+use rattle_jsonschema::{JsonSchema, SchemaCompileError};
+use rattle_url::parse_query_pairs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterLocation {
+    Path,
+    Query,
+    Header,
+}
+
+impl ParameterLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParameterLocation::Path => "path",
+            ParameterLocation::Query => "query",
+            ParameterLocation::Header => "header",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamScalarType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+}
+
+impl ParamScalarType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParamScalarType::String => "string",
+            ParamScalarType::Integer => "integer",
+            ParamScalarType::Number => "number",
+            ParamScalarType::Boolean => "boolean",
+        }
+    }
+
+    pub fn validate_text(self, raw: &str) -> bool {
+        match self {
+            ParamScalarType::String => true,
+            ParamScalarType::Integer => raw.parse::<i64>().is_ok(),
+            ParamScalarType::Number => raw.parse::<f64>().is_ok_and(|f| f.is_finite()),
+            ParamScalarType::Boolean => {
+                raw == "true" || raw == "false" || raw == "1" || raw == "0"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiParameter {
+    pub name: String,
+    pub location: ParameterLocation,
+    pub required: bool,
+    pub scalar_type: ParamScalarType,
+    pub description: Option<String>,
+}
+
+impl ApiParameter {
+    pub fn path(name: &str, scalar_type: ParamScalarType) -> ApiParameter {
+        ApiParameter {
+            name: String::from(name),
+            location: ParameterLocation::Path,
+            required: true,
+            scalar_type,
+            description: None,
+        }
+    }
+
+    pub fn query(name: &str, scalar_type: ParamScalarType, required: bool) -> ApiParameter {
+        ApiParameter {
+            name: String::from(name),
+            location: ParameterLocation::Query,
+            required,
+            scalar_type,
+            description: None,
+        }
+    }
+
+    pub fn header(name: &str, scalar_type: ParamScalarType, required: bool) -> ApiParameter {
+        ApiParameter {
+            name: String::from(name),
+            location: ParameterLocation::Header,
+            required,
+            scalar_type,
+            description: None,
+        }
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.insert("name", JsonValue::from(self.name.as_str()));
+        o.insert("in", JsonValue::from(self.location.as_str()));
+        o.insert("required", JsonValue::from(self.required));
+        if let Some(ref d) = self.description {
+            o.insert("description", JsonValue::from(d.as_str()));
+        }
+        let mut sch = JsonObject::new();
+        sch.insert("type", JsonValue::from(self.scalar_type.as_str()));
+        o.insert("schema", JsonValue::Object(sch));
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiResponseSpec {
+    pub status: u16,
+    pub description: String,
+    pub schema_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiOperation {
+    pub method: String, // lowercase: "get", "post", "put", "delete", "patch"
+    pub path_template: String,
+    pub operation_id: String,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub parameters: Vec<ApiParameter>,
+    pub request_schema_ref: Option<String>,
+    pub request_required: bool,
+    pub responses: Vec<ApiResponseSpec>,
+    pub security_schemes: Vec<String>,
+}
+
+impl ApiOperation {
+    pub fn new(method: &str, path_template: &str, operation_id: &str, summary: &str) -> ApiOperation {
+        ApiOperation {
+            method: method.to_ascii_lowercase(),
+            path_template: String::from(path_template),
+            operation_id: String::from(operation_id),
+            summary: String::from(summary),
+            tags: Vec::new(),
+            parameters: Vec::new(),
+            request_schema_ref: None,
+            request_required: false,
+            responses: Vec::new(),
+            security_schemes: Vec::new(),
+        }
+    }
+
+    pub fn with_tag(mut self, tag: &str) -> ApiOperation {
+        self.tags.push(String::from(tag));
+        self
+    }
+
+    pub fn with_param(mut self, param: ApiParameter) -> ApiOperation {
+        self.parameters.push(param);
+        self
+    }
+
+    pub fn with_json_body(mut self, schema_name: &str, required: bool) -> ApiOperation {
+        self.request_schema_ref = Some(String::from(schema_name));
+        self.request_required = required;
+        self
+    }
+
+    pub fn with_response(mut self, status: u16, description: &str, schema_name: Option<&str>) -> ApiOperation {
+        self.responses.push(ApiResponseSpec {
+            status,
+            description: String::from(description),
+            schema_ref: schema_name.map(String::from),
+        });
+        self
+    }
+
+    pub fn with_security(mut self, scheme_name: &str) -> ApiOperation {
+        self.security_schemes.push(String::from(scheme_name));
+        self
+    }
+
+    fn to_json_object(&self) -> JsonObject {
+        let mut o = JsonObject::new();
+        o.insert("operationId", JsonValue::from(self.operation_id.as_str()));
+        o.insert("summary", JsonValue::from(self.summary.as_str()));
+        if !self.tags.is_empty() {
+            o.insert(
+                "tags",
+                JsonValue::Array(
+                    self.tags
+                        .iter()
+                        .map(|t| JsonValue::from(t.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.parameters.is_empty() {
+            o.insert(
+                "parameters",
+                JsonValue::Array(self.parameters.iter().map(ApiParameter::to_json).collect()),
+            );
+        }
+        if let Some(ref sname) = self.request_schema_ref {
+            let mut ref_obj = JsonObject::new();
+            ref_obj.insert(
+                "$ref",
+                JsonValue::from(format!("#/components/schemas/{}", sname)),
+            );
+            let mut media = JsonObject::new();
+            media.insert("schema", JsonValue::Object(ref_obj));
+            let mut content = JsonObject::new();
+            content.insert("application/json", JsonValue::Object(media));
+            let mut rb = JsonObject::new();
+            rb.insert("required", JsonValue::from(self.request_required));
+            rb.insert("content", JsonValue::Object(content));
+            o.insert("requestBody", JsonValue::Object(rb));
+        }
+        let mut resps = JsonObject::new();
+        for r in &self.responses {
+            let mut ro = JsonObject::new();
+            ro.insert("description", JsonValue::from(r.description.as_str()));
+            if let Some(ref sname) = r.schema_ref {
+                let mut ref_obj = JsonObject::new();
+                ref_obj.insert(
+                    "$ref",
+                    JsonValue::from(format!("#/components/schemas/{}", sname)),
+                );
+                let mut media = JsonObject::new();
+                media.insert("schema", JsonValue::Object(ref_obj));
+                let mut content = JsonObject::new();
+                content.insert("application/json", JsonValue::Object(media));
+                ro.insert("content", JsonValue::Object(content));
+            }
+            resps.insert(&r.status.to_string(), JsonValue::Object(ro));
+        }
+        o.insert("responses", JsonValue::Object(resps));
+        if !self.security_schemes.is_empty() {
+            let sec_arr: Vec<JsonValue> = self
+                .security_schemes
+                .iter()
+                .map(|s| {
+                    let mut so = JsonObject::new();
+                    so.insert(s.as_str(), JsonValue::Array(Vec::new()));
+                    JsonValue::Object(so)
+                })
+                .collect();
+            o.insert("security", JsonValue::Array(sec_arr));
+        }
+        o
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecuritySchemeSpec {
+    BearerJwt { bearer_format: String },
+    ApiKeyHeader { header_name: String },
+    OAuth2AuthCode {
+        authorization_url: String,
+        token_url: String,
+    },
+}
+
+impl SecuritySchemeSpec {
+    fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        match self {
+            SecuritySchemeSpec::BearerJwt { bearer_format } => {
+                o.insert("type", JsonValue::from("http"));
+                o.insert("scheme", JsonValue::from("bearer"));
+                o.insert("bearerFormat", JsonValue::from(bearer_format.as_str()));
+            }
+            SecuritySchemeSpec::ApiKeyHeader { header_name } => {
+                o.insert("type", JsonValue::from("apiKey"));
+                o.insert("in", JsonValue::from("header"));
+                o.insert("name", JsonValue::from(header_name.as_str()));
+            }
+            SecuritySchemeSpec::OAuth2AuthCode {
+                authorization_url,
+                token_url,
+            } => {
+                o.insert("type", JsonValue::from("oauth2"));
+                let mut ac = JsonObject::new();
+                ac.insert("authorizationUrl", JsonValue::from(authorization_url.as_str()));
+                ac.insert("tokenUrl", JsonValue::from(token_url.as_str()));
+                ac.insert("scopes", JsonValue::Object(JsonObject::new()));
+                let mut flows = JsonObject::new();
+                flows.insert("authorizationCode", JsonValue::Object(ac));
+                o.insert("flows", JsonValue::Object(flows));
+            }
+        }
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenApiSpec {
+    pub title: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub servers: Vec<String>,
+    pub operations: Vec<ApiOperation>,
+    pub schemas: BTreeMap<String, JsonValue>,
+    pub security_schemes: BTreeMap<String, SecuritySchemeSpec>,
+}
+
+impl OpenApiSpec {
+    pub fn new(title: &str, version: &str) -> OpenApiSpec {
+        OpenApiSpec {
+            title: String::from(title),
+            version: String::from(version),
+            description: None,
+            servers: Vec::new(),
+            operations: Vec::new(),
+            schemas: BTreeMap::new(),
+            security_schemes: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_server(&mut self, url: &str) {
+        self.servers.push(String::from(url));
+    }
+
+    pub fn add_schema_json(&mut self, name: &str, schema_json: &str) -> Result<(), &'static str> {
+        let val = parse_json(schema_json).map_err(|_| "invalid_component_schema_json")?;
+        self.schemas.insert(String::from(name), val);
+        Ok(())
+    }
+
+    pub fn add_security_scheme(&mut self, name: &str, scheme: SecuritySchemeSpec) {
+        self.security_schemes.insert(String::from(name), scheme);
+    }
+
+    pub fn add_operation(&mut self, op: ApiOperation) {
+        self.operations.push(op);
+    }
+
+    /// Structural OpenAPI 3.1.0 linter verifying `operationId` uniqueness, `{path}` parameter declarations,
+    /// and component `$ref` target existence.
+    pub fn lint(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        let mut seen_op_ids = BTreeSet::new();
+
+        for op in &self.operations {
+            if !seen_op_ids.insert(op.operation_id.clone()) {
+                errs.push(format!("duplicate operationId: {}", op.operation_id));
+            }
+            for seg in op.path_template.split('/') {
+                if let Some(pname) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    let declared = op.parameters.iter().any(|p| {
+                        p.location == ParameterLocation::Path && p.name == pname && p.required
+                    });
+                    if !declared {
+                        errs.push(format!(
+                            "operation {} missing required path parameter '{}'",
+                            op.operation_id, pname
+                        ));
+                    }
+                }
+            }
+            if let Some(ref sref) = op.request_schema_ref {
+                if !self.schemas.contains_key(sref) {
+                    errs.push(format!(
+                        "operation {} references unknown request schema '{}'",
+                        op.operation_id, sref
+                    ));
+                }
+            }
+            for r in &op.responses {
+                if let Some(ref sref) = r.schema_ref {
+                    if !self.schemas.contains_key(sref) {
+                        errs.push(format!(
+                            "operation {} response {} references unknown schema '{}'",
+                            op.operation_id, r.status, sref
+                        ));
+                    }
+                }
+            }
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut root = JsonObject::new();
+        root.insert("openapi", JsonValue::from("3.1.0"));
+        root.insert(
+            "jsonSchemaDialect",
+            JsonValue::from("https://spec.openapis.org/oas/3.1/dialect/base"),
+        );
+
+        let mut info = JsonObject::new();
+        info.insert("title", JsonValue::from(self.title.as_str()));
+        info.insert("version", JsonValue::from(self.version.as_str()));
+        if let Some(ref d) = self.description {
+            info.insert("description", JsonValue::from(d.as_str()));
+        }
+        root.insert("info", JsonValue::Object(info));
+
+        if !self.servers.is_empty() {
+            let srvs: Vec<JsonValue> = self
+                .servers
+                .iter()
+                .map(|u| {
+                    let mut so = JsonObject::new();
+                    so.insert("url", JsonValue::from(u.as_str()));
+                    JsonValue::Object(so)
+                })
+                .collect();
+            root.insert("servers", JsonValue::Array(srvs));
+        }
+
+        let mut paths_map: BTreeMap<String, JsonObject> = BTreeMap::new();
+        for op in &self.operations {
+            let entry = paths_map
+                .entry(op.path_template.clone())
+                .or_insert_with(JsonObject::new);
+            entry.insert(&op.method, JsonValue::Object(op.to_json_object()));
+        }
+        let mut paths_obj = JsonObject::new();
+        for (p, item) in paths_map {
+            paths_obj.insert(&p, JsonValue::Object(item));
+        }
+        root.insert("paths", JsonValue::Object(paths_obj));
+
+        let mut comps = JsonObject::new();
+        if !self.schemas.is_empty() {
+            let mut sch_obj = JsonObject::new();
+            for (k, v) in &self.schemas {
+                sch_obj.insert(k, v.clone());
+            }
+            comps.insert("schemas", JsonValue::Object(sch_obj));
+        }
+        if !self.security_schemes.is_empty() {
+            let mut sec_obj = JsonObject::new();
+            for (k, v) in &self.security_schemes {
+                sec_obj.insert(k, v.to_json());
+            }
+            comps.insert("securitySchemes", JsonValue::Object(sec_obj));
+        }
+        root.insert("components", JsonValue::Object(comps));
+
+        JsonValue::Object(root)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        json_to_string(&self.to_json_value())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Runtime Contract Router & Request Validator (`OpenApiRouter`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContractError {
+    SchemaCompile(SchemaCompileError),
+    LintErrors(Vec<String>),
+    RouteNotFound,
+    MethodNotAllowed,
+    MissingParameter {
+        location: &'static str,
+        name: String,
+    },
+    InvalidParameterType {
+        location: &'static str,
+        name: String,
+    },
+    MissingRequestBody,
+    InvalidJsonBody,
+    BodySchemaViolation(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchedOperation {
+    pub operation_id: String,
+    pub path_params: BTreeMap<String, String>,
+    pub query_params: BTreeMap<String, String>,
+}
+
+pub struct OpenApiRouter {
+    operations: Vec<ApiOperation>,
+    compiled_schemas: BTreeMap<String, JsonSchema>,
+}
+
+impl OpenApiRouter {
+    pub fn compile(spec: &OpenApiSpec) -> Result<OpenApiRouter, ContractError> {
+        spec.lint().map_err(ContractError::LintErrors)?;
+        let mut compiled_schemas = BTreeMap::new();
+        for (name, raw) in &spec.schemas {
+            let sch = JsonSchema::compile(raw).map_err(ContractError::SchemaCompile)?;
+            compiled_schemas.insert(name.clone(), sch);
+        }
+        Ok(OpenApiRouter {
+            operations: spec.operations.clone(),
+            compiled_schemas,
+        })
+    }
+
+    pub fn validate_request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<MatchedOperation, ContractError> {
+        let (path_only, qs_opt) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
+        };
+        let method_lc = method.to_ascii_lowercase();
+        let mut path_matched_other_method = false;
+
+        for op in &self.operations {
+            let Some(path_params) = match_path_template(&op.path_template, path_only) else {
+                continue;
+            };
+            if op.method != method_lc {
+                path_matched_other_method = true;
+                continue;
+            }
+
+            let mut query_map = BTreeMap::new();
+            if let Some(qs) = qs_opt {
+                if let Ok(pairs) = parse_query_pairs(qs) {
+                    for (k, v) in pairs {
+                        query_map.insert(k, v);
+                    }
+                }
+            }
+
+            for param in &op.parameters {
+                match param.location {
+                    ParameterLocation::Path => {
+                        let val = path_params.get(&param.name).ok_or_else(|| {
+                            ContractError::MissingParameter {
+                                location: "path",
+                                name: param.name.clone(),
+                            }
+                        })?;
+                        if !param.scalar_type.validate_text(val) {
+                            return Err(ContractError::InvalidParameterType {
+                                location: "path",
+                                name: param.name.clone(),
+                            });
+                        }
+                    }
+                    ParameterLocation::Query => match query_map.get(&param.name) {
+                        Some(val) => {
+                            if !param.scalar_type.validate_text(val) {
+                                return Err(ContractError::InvalidParameterType {
+                                    location: "query",
+                                    name: param.name.clone(),
+                                });
+                            }
+                        }
+                        None if param.required => {
+                            return Err(ContractError::MissingParameter {
+                                location: "query",
+                                name: param.name.clone(),
+                            });
+                        }
+                        None => {}
+                    },
+                    ParameterLocation::Header => {
+                        let found = headers
+                            .iter()
+                            .find(|(hk, _)| hk.eq_ignore_ascii_case(&param.name))
+                            .map(|(_, hv)| *hv);
+                        match found {
+                            Some(val) => {
+                                if !param.scalar_type.validate_text(val) {
+                                    return Err(ContractError::InvalidParameterType {
+                                        location: "header",
+                                        name: param.name.clone(),
+                                    });
+                                }
+                            }
+                            None if param.required => {
+                                return Err(ContractError::MissingParameter {
+                                    location: "header",
+                                    name: param.name.clone(),
+                                });
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref sref) = op.request_schema_ref {
+                let raw_bytes = match body {
+                    Some(b) if !b.is_empty() => b,
+                    _ if op.request_required => return Err(ContractError::MissingRequestBody),
+                    _ => b"",
+                };
+                if !raw_bytes.is_empty() {
+                    let body_str =
+                        core::str::from_utf8(raw_bytes).map_err(|_| ContractError::InvalidJsonBody)?;
+                    let jval = parse_json(body_str).map_err(|_| ContractError::InvalidJsonBody)?;
+                    if let Some(sch) = self.compiled_schemas.get(sref) {
+                        if let Err(errs) = sch.validate(&jval) {
+                            let msg = format!("{}: {}", errs[0].instance_path, errs[0].message);
+                            return Err(ContractError::BodySchemaViolation(msg));
+                        }
+                    }
+                }
+            }
+
+            return Ok(MatchedOperation {
+                operation_id: op.operation_id.clone(),
+                path_params,
+                query_params: query_map,
+            });
+        }
+
+        if path_matched_other_method {
+            Err(ContractError::MethodNotAllowed)
+        } else {
+            Err(ContractError::RouteNotFound)
+        }
+    }
+}
+
+fn match_path_template(template: &str, actual: &str) -> Option<BTreeMap<String, String>> {
+    let t_segs: Vec<&str> = template.trim_matches('/').split('/').collect();
+    let a_segs: Vec<&str> = actual.trim_matches('/').split('/').collect();
+    if t_segs.len() != a_segs.len() {
+        return None;
+    }
+    let mut params = BTreeMap::new();
+    for (ts, asg) in t_segs.into_iter().zip(a_segs.into_iter()) {
+        if let Some(pname) = ts.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            if asg.is_empty() {
+                return None;
+            }
+            params.insert(String::from(pname), String::from(asg));
+        } else if ts != asg {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openapi31_builder_linter_templated_routing_and_jsonschema_contract_validation() {
+        let mut spec = OpenApiSpec::new("Model Gateway API", "1.0.0");
+        spec.add_server("https://api.example.org");
+        spec.add_security_scheme(
+            "bearerAuth",
+            SecuritySchemeSpec::BearerJwt {
+                bearer_format: String::from("JWT"),
+            },
+        );
+        spec.add_schema_json(
+            "PlaceAskRequest",
+            r#"{
+                "type": "object",
+                "required": ["price_per_1k", "units"],
+                "properties": {
+                    "price_per_1k": { "type": "integer", "minimum": 1 },
+                    "units": { "type": "integer", "minimum": 100 }
+                },
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+
+        spec.add_operation(
+            ApiOperation::new(
+                "POST",
+                "/api/v1/markets/{market_id}/orders",
+                "placeMarketOrder",
+                "Places a limit ask order on a model market",
+            )
+            .with_tag("trading")
+            .with_param(ApiParameter::path("market_id", ParamScalarType::Integer))
+            .with_param(ApiParameter::query("dry_run", ParamScalarType::Boolean, false))
+            .with_json_body("PlaceAskRequest", true)
+            .with_response(201, "Order Created", None)
+            .with_security("bearerAuth"),
+        );
+
+        let json_doc = spec.to_json_string();
+        assert!(json_doc.contains("\"openapi\":\"3.1.0\""));
+        assert!(json_doc.contains("\"#/components/schemas/PlaceAskRequest\""));
+
+        let router = OpenApiRouter::compile(&spec).unwrap();
+        let matched = router
+            .validate_request(
+                "POST",
+                "/api/v1/markets/42/orders?dry_run=true",
+                &[("Authorization", "Bearer tok")],
+                Some(br#"{"price_per_1k":8000,"units":5000}"#),
+            )
+            .unwrap();
+        assert_eq!(matched.operation_id, "placeMarketOrder");
+        assert_eq!(
+            matched.path_params.get("market_id").map(String::as_str),
+            Some("42")
+        );
+
+        // Non-integer `{market_id}` rejected!
+        assert!(matches!(
+            router.validate_request(
+                "POST",
+                "/api/v1/markets/not-an-int/orders",
+                &[],
+                Some(br#"{"price_per_1k":8000,"units":5000}"#),
+            ),
+            Err(ContractError::InvalidParameterType { location: "path", .. })
+        ));
+
+        // Schema violation (`units < 100`) rejected!
+        assert!(matches!(
+            router.validate_request(
+                "POST",
+                "/api/v1/markets/42/orders",
+                &[],
+                Some(br#"{"price_per_1k":8000,"units":10}"#),
+            ),
+            Err(ContractError::BodySchemaViolation(_))
+        ));
+    }
+}

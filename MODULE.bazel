@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-openapi: OpenAPI v3.1.0 specification builder, linter, JSON Schema 2020-12 contract router & validator."""
+
+module(
+    name = "rattle_openapi",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_json", version = "0.1.0")
+bazel_dep(name = "rattle_regex", version = "0.1.0")
+bazel_dep(name = "rattle_jsonschema", version = "0.1.0")
+bazel_dep(name = "rattle_url", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_json",
+    commit = "75f894ff7f341bde51012f801399974cc20c62e7",
+    remote = "https://github.com/PraxisGrove/rattle-json.git",
+)
+
+git_override(
+    module_name = "rattle_regex",
+    commit = "e8d220655c6b6c16aca7b69f6a89c4d63911f305",
+    remote = "https://github.com/PraxisGrove/rattle-regex.git",
+)
+
+git_override(
+    module_name = "rattle_jsonschema",
+    commit = "7cbd1d5799a1400f43e321791639085eae3c3f6c",
+    remote = "https://github.com/PraxisGrove/rattle-jsonschema.git",
+)
+
+git_override(
+    module_name = "rattle_url",
+    commit = "26a5ae80c6df893bd457d724d50c1753ca4c6312",
+    remote = "https://github.com/PraxisGrove/rattle-url.git",
+)

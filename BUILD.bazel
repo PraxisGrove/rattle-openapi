@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rattle_openapi",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_json//:rattle_json",
+        "@rattle_jsonschema//:rattle_jsonschema",
+        "@rattle_url//:rattle_url",
+    ],
+)
+
+rattle_test(
+    name = "rattle_openapi_test",
+    crate = ":rattle_openapi",
+    proved = False,
+)

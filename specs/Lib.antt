@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Valid HTTP response status code range invariant: 100 <= status <= 599.
+abbrev pub valid_http_status_code : ℕ → Bool
+valid_http_status_code code =
+  if leb 100 code then leb code 599 else Bool.false
